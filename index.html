@@ -298,12 +298,23 @@ function setMe(lat, lon, fly) {
   if (fly) { clearInterval(spinTimer); map.flyTo({ center: [lon, lat], zoom: 15.6, pitch: 55, bearing: -20, duration: 4500, essential: true }); }
   visit(lat, lon);
 }
+function geoFail(err) {
+  const c = err && err.code;
+  if (c === 1) toast('Ubicación bloqueada. En iPhone: Ajustes > Privacidad > Localización > Safari (o Streetz) > "Al usar la app". Luego recarga.');
+  else if (c === 2) toast('No hay señal de ubicación ahora mismo. Prueba al aire libre o con GPS activado.');
+  else if (c === 3) toast('La ubicación tarda demasiado. Inténtalo otra vez.');
+  else toast('No he podido obtener tu ubicación. Busca una ciudad o simula un paseo.');
+}
 function locate(fly) {
   if (!navigator.geolocation) { toast('Este navegador no ofrece ubicación. Busca una ciudad o simula un paseo.'); return; }
-  navigator.geolocation.getCurrentPosition((p) => {
+  const ok = (p) => {
     setMe(p.coords.latitude, p.coords.longitude, fly);
-    if (watchId == null) watchId = navigator.geolocation.watchPosition((q) => { if (!walking) setMe(q.coords.latitude, q.coords.longitude, false); }, () => {}, { enableHighAccuracy: true, maximumAge: 5000 });
-  }, () => toast('No he podido obtener tu ubicación. Busca una ciudad o simula un paseo.'), { enableHighAccuracy: true, timeout: 15000 });
+    if (watchId == null) watchId = navigator.geolocation.watchPosition((q) => { if (!walking) setMe(q.coords.latitude, q.coords.longitude, false); }, () => {}, { enableHighAccuracy: false, maximumAge: 10000 });
+  };
+  navigator.geolocation.getCurrentPosition(ok, (e1) => {
+    if (e1 && e1.code === 1) { geoFail(e1); return; }
+    navigator.geolocation.getCurrentPosition(ok, geoFail, { enableHighAccuracy: false, timeout: 20000, maximumAge: 600000 });
+  }, { enableHighAccuracy: true, timeout: 8000, maximumAge: 60000 });
 }
 $('#btnLocate').addEventListener('click', () => { store.set('consent', true); locate(true); });
 
