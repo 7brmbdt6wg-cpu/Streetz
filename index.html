@@ -134,6 +134,20 @@ function fogFeature(explored) {
 }
 function areaKm2(explored) { let a = 0; explored.forEach((k) => { const y = +k.split(':')[1]; const m = metersPerCell(latOf(y + 0.5)); a += (m * m) / 1e6; }); return a; }
 const levelOf = (xp) => Math.floor(Math.sqrt(xp / 40)) + 1;
+
+function ringHas(x, y, r) { let c = false; for (let i = 0, j = r.length - 1; i < r.length; j = i++) { const xi = r[i][0], yi = r[i][1], xj = r[j][0], yj = r[j][1]; if ((yi > y) !== (yj > y) && x < ((xj - xi) * (y - yi)) / (yj - yi) + xi) c = !c; } return c; }
+function polyHas(x, y, rings) { if (!rings.length || !ringHas(x, y, rings[0])) return false; for (let i = 1; i < rings.length; i++) if (ringHas(x, y, rings[i])) return false; return true; }
+function polysOf(g) { return g && g.type === 'Polygon' ? [g.coordinates] : g && g.type === 'MultiPolygon' ? g.coordinates : []; }
+function geomHas(x, y, g) { const ps = polysOf(g); for (let i = 0; i < ps.length; i++) if (polyHas(x, y, ps[i])) return true; return false; }
+function geomBox(g) { let a = 1e9, b = 1e9, c = -1e9, d = -1e9; polysOf(g).forEach((p) => p[0].forEach((q) => { if (q[0] < a) a = q[0]; if (q[1] < b) b = q[1]; if (q[0] > c) c = q[0]; if (q[1] > d) d = q[1]; })); return [a, b, c, d]; }
+function cellsInGeom(g, cap) {
+  const bx = geomBox(g); if (bx[0] > bx[2]) return null;
+  const x0 = toX(bx[0]), x1 = toX(bx[2]), y0 = toY(bx[3]), y1 = toY(bx[1]);
+  if ((x1 - x0 + 1) * (y1 - y0 + 1) > cap * 4) return null;
+  const out = new Set();
+  for (let x = x0; x <= x1; x++) for (let y = y0; y <= y1; y++) if (geomHas(lonOf(x + 0.5), latOf(y + 0.5), g)) { out.add(x + ':' + y); if (out.size > cap) return null; }
+  return out;
+}
 // </pure>
 
 /* ===== Datos locales ===== */
@@ -146,7 +160,7 @@ const explored = new Set(store.get('cells', []));
 const countries = new Set(store.get('countries', []));
 let saved = store.get('saved', []);
 let xp = store.get('xp', 0);
-let me = null, walking = false, watchId = null, lastGeo = 0, lastGeoPos = null, barrio = '';
+let me = null, walking = false, watchId = null, lastGeo = 0, lastGeoPos = null, barrio = '', barrioCells = null, barrioGeom = null, barrioKey = '';
 const today = new Date().toISOString().slice(0, 10);
 const day = store.get('day', { date: today, cells: 0, done: false });
 if (day.date !== today) { day.date = today; day.cells = 0; day.done = false; }
@@ -230,6 +244,8 @@ function addGameLayers() {
   if (labelFont) map.addLayer({ id: 'sz-poi-label', type: 'symbol', source: vecSource, 'source-layer': 'poi', minzoom: 16, filter: ['has', 'name'], layout: { 'text-field': ['get', 'name'], 'text-font': labelFont, 'text-size': 12, 'text-offset': [0, 1.2], 'text-anchor': 'top', 'text-optional': true }, paint: { 'text-color': '#EAF0FF', 'text-halo-color': '#05070C', 'text-halo-width': 1.4 } });
   map.addSource('sz-fog', { type: 'geojson', data: fogFeature(explored) });
   map.addLayer({ id: 'sz-fog', type: 'fill', source: 'sz-fog', minzoom: 10, paint: { 'fill-color': '#04060C', 'fill-opacity': 0.62 } });
+  map.addSource('sz-barrio', { type: 'geojson', data: { type: 'FeatureCollection', features: [] } });
+  map.addLayer({ id: 'sz-barrio-line', type: 'line', source: 'sz-barrio', minzoom: 10, paint: { 'line-color': '#00E5FF', 'line-width': 2, 'line-dasharray': [2, 2], 'line-opacity': 0.8 } });
   map.on('click', 'sz-poi', (e) => { if (e.features && e.features[0]) showPoi(e.features[0]); });
   map.on('mouseenter', 'sz-poi', () => { map.getCanvas().style.cursor = 'pointer'; });
   map.on('mouseleave', 'sz-poi', () => { map.getCanvas().style.cursor = ''; });
@@ -272,7 +288,15 @@ function visit(lat, lon) {
   }
   geocodeSoon(lat, lon); updateStats(lat, lon);
 }
-function neighbourhood(lat, lon) { const all = cellsAround(lat, lon, 1500); let n = 0; all.forEach((c) => { if (explored.has(c[0] + ':' + c[1])) n++; }); return { total: all.length, n, pct: Math.floor((100 * n) / all.length) }; }
+function neighbourhood(lat, lon) {
+  if (barrioCells && barrioCells.size) { let n = 0; barrioCells.forEach((k) => { if (explored.has(k)) n++; }); return { total: barrioCells.size, n, pct: Math.min(100, Math.floor((100 * n) / barrioCells.size)), real: true }; }
+  const all = cellsAround(lat, lon, 1500); let n = 0; all.forEach((c) => { if (explored.has(c[0] + ':' + c[1])) n++; });
+  return { total: all.length, n, pct: Math.floor((100 * n) / all.length), real: false };
+}
+function showBarrioOutline() {
+  const src = map && map.getSource('sz-barrio'); if (!src) return;
+  src.setData(barrioGeom ? { type: 'Feature', properties: {}, geometry: barrioGeom } : { type: 'FeatureCollection', features: [] });
+}
 function updateStats(lat, lon) {
   const p = me ? [me.lat, me.lon] : lat != null ? [lat, lon] : null;
   if (p) { const r = neighbourhood(p[0], p[1]); $('#statPct').textContent = r.pct + '%'; $('#statLbl').textContent = barrio ? barrio : 'tu barrio'; }
@@ -282,9 +306,19 @@ async function geocodeSoon(lat, lon) {
   if (Date.now() - lastGeo < 20000 || (lastGeoPos && distM(lat, lon, lastGeoPos[0], lastGeoPos[1]) < 400)) return;
   lastGeo = Date.now(); lastGeoPos = [lat, lon];
   try {
-    const r = await fetch('https://nominatim.openstreetmap.org/reverse?format=jsonv2&zoom=14&accept-language=es&lat=' + lat + '&lon=' + lon);
+    const r = await fetch('https://nominatim.openstreetmap.org/reverse?format=jsonv2&zoom=14&polygon_geojson=1&polygon_threshold=0.0003&accept-language=es&lat=' + lat + '&lon=' + lon);
     if (!r.ok) return; const j = await r.json(); const a = j.address || {};
     barrio = a.suburb || a.neighbourhood || a.city_district || a.village || a.town || a.city || '';
+    const key = (j.osm_type || '') + (j.osm_id || '');
+    if (key !== barrioKey) {
+      barrioKey = key; barrioCells = null; barrioGeom = null;
+      const g = j.geojson;
+      if (g && (g.type === 'Polygon' || g.type === 'MultiPolygon')) {
+        const cells = cellsInGeom(g, 15000);
+        if (cells && cells.size >= 4) { barrioCells = cells; barrioGeom = g; }
+      }
+      showBarrioOutline();
+    }
     if (a.country_code && !countries.has(a.country_code)) { countries.add(a.country_code); store.set('countries', Array.from(countries)); toast('Nuevo país descubierto: ' + (a.country || a.country_code.toUpperCase())); }
     updateStats(lat, lon);
   } catch (e) { /* sin red: se ignora */ }
@@ -356,7 +390,7 @@ $('#btnProgress').addEventListener('click', () => {
   const B = [[explored.size >= 1, 'Primeros pasos', 'Descubre tu primera zona'], [explored.size >= 50, 'Callejero', '50 zonas descubiertas'], [explored.size >= 300, 'Cartógrafo', '300 zonas descubiertas'], [countries.size >= 2, 'Viajero', '2 países visitados']];
   openSheet('<h2>Tu progreso</h2><div class="muted">' + esc(store.get('nick', 'Explorador')) + ' · nivel ' + lv + ' · ' + xp + ' XP</div>' +
     '<div class="grid2" style="margin-top:12px"><div class="tile"><b>' + explored.size + '</b><span class="muted">zonas de ~' + Math.round(metersPerCell(40)) + ' m</span></div><div class="tile"><b>' + a.toFixed(2) + ' km²</b><span class="muted">explorados</span></div><div class="tile"><b>' + countries.size + '</b><span class="muted">países</span></div><div class="tile"><b>' + streak.n + '</b><span class="muted">días de racha</span></div></div>' +
-    (nb ? '<div class="tile" style="margin-top:8px"><div style="display:flex;justify-content:space-between"><b style="font-size:16px">' + esc(barrio || 'Tu barrio') + '</b><span style="color:var(--lime);font-weight:700">' + nb.pct + '%</span></div><div class="bar"><i style="width:' + nb.pct + '%"></i></div><span class="muted" style="font-size:12px">Radio de 1,5 km alrededor de ti</span></div>' : '') +
+    (nb ? '<div class="tile" style="margin-top:8px"><div style="display:flex;justify-content:space-between"><b style="font-size:16px">' + esc(barrio || 'Tu barrio') + '</b><span style="color:var(--lime);font-weight:700">' + nb.pct + '%</span></div><div class="bar"><i style="width:' + nb.pct + '%"></i></div><span class="muted" style="font-size:12px">' + (nb.real ? 'Límites reales del barrio · ' + nb.n + ' de ' + nb.total + ' zonas' : 'Radio de 1,5 km alrededor de ti (sin límites de barrio)') + '</span></div>' : '') +
     '<div class="tile" style="margin-top:8px"><b style="font-size:16px">Misión de hoy</b><span class="muted">Descubre 10 zonas nuevas · ' + Math.min(day.cells, 10) + '/10' + (day.done ? ' · cumplida' : '') + '</span><div class="bar"><i style="width:' + Math.min(100, day.cells * 10) + '%;background:var(--amber)"></i></div></div>' +
     '<h2 style="margin-top:16px;font-size:16px">Logros</h2><div class="grid2">' + B.map((b) => '<div class="tile badge ' + (b[0] ? 'on' : '') + '"><b style="font-size:14px">' + b[1] + '</b><span class="muted" style="font-size:12px">' + b[2] + '</span></div>').join('') + '</div>');
 });
